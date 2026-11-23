@@ -60,6 +60,10 @@ h1.small{font-size:28px;text-transform:none;letter-spacing:0;line-height:1.05}
 .stack{display:flex;flex-direction:column;gap:12px}
 .route{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;text-align:left;background:var(--surface);border:1px solid var(--line);border-left:6px solid var(--accent);border-radius:14px;padding:16px}
 .route .name{font:700 26px/1.1 var(--display)}
+.route.editrow{border-left-color:var(--bad-ink)}
+.delconfirm{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}
+.actions .btn{flex:1}
 .route .sub{color:var(--muted);font-size:14px;margin-top:4px}
 .glance{display:flex;flex-direction:column;align-items:flex-end;gap:3px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
 .glance small{font-size:12px;color:var(--muted)}
@@ -143,16 +147,145 @@ input[type=search],input[type=text]{width:100%;font-size:16px;padding:12px;borde
 .confirm{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:24px}
 .foot{margin-top:28px;color:var(--muted);font-size:13px}
 @media (prefers-reduced-motion:no-preference){.jbody{animation:fade .15s ease-out}@keyframes fade{from{opacity:.4}to{opacity:1}}}
+select{width:100%;font-size:16px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);font-family:inherit}
+select:focus-visible,button.trow:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.field small{display:block;color:var(--muted);font-size:13px;margin-top:6px}
+.worknote{display:block;font-size:13px;color:var(--warn-ink);margin-top:6px;font-weight:500}
+button.trow{width:100%;background:none;border:0;border-top:1px solid var(--board-line);color:inherit;text-align:left;font:inherit;cursor:pointer}
+.trow .tag.soon{color:var(--board-muted);border-color:#2B3448}
+.bnotes{font:400 14px/1.4 var(--body);color:var(--board-muted);margin-top:8px}
+.bnotes b{color:var(--board-ink);font-weight:600}
+.tdetail{margin:0 0 8px 6px;padding:2px 0 8px 12px;border-left:2px solid #2B3448;font:400 14px/1.35 var(--body);color:var(--board-muted)}
+.stops{list-style:none;margin:6px 0;padding:0}
+.stops li{display:flex;justify-content:space-between;gap:10px;padding:3px 0;color:var(--board-ink)}
+.stops li span:last-child{color:var(--board-muted);font-variant-numeric:tabular-nums}
+.stops li.dest,.stops li.dest span:last-child{color:var(--amber);font-weight:600}
+.copybox textarea{width:100%;height:180px;font:12px/1.35 ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:10px;padding:10px;background:var(--surface);color:var(--ink)}
+.okmsg{color:var(--good);font-weight:600;margin:10px 0}
+.steps{margin:0 0 16px;padding-left:22px}
+.steps li{margin:0 0 8px}
+.bottom-actions{display:flex;flex-direction:column;gap:10px;align-items:flex-start;margin-top:24px}
 </style>
 </head>
 <body>
 <div class="app" id="app"></div>
-<script>
+<script type="text/plain" id="widget-runtime">
+// ---------- widget ----------
 const API='https://api.tfl.gov.uk';
-const JOURNEY_MODES='tube,dlr,overground,elizabeth-line,tram,national-rail,walking';
+const fm=FileManager.local();
+const cacheDir=fm.joinPath(fm.documentsDirectory(),'tubetimes-cache');
+if(!fm.fileExists(cacheDir)) fm.createDirectory(cacheDir);
+async function get(path){
+  const req=new Request(API+path);
+  req.timeoutInterval=20;
+  const json=await req.loadJSON();
+  const code=req.response&&req.response.statusCode;
+  if(code&&code>=400) throw new Error('TfL error '+code);
+  return json;
+}
+async function lineSeqs(line){
+  const file=fm.joinPath(cacheDir,'seq-'+line+'.json');
+  try{if(fm.fileExists(file)){const c=JSON.parse(fm.readString(file));if(Date.now()-c.t<7*864e5&&c.routes.length)return c;}}catch(e){}
+  const routes=[],names={};
+  for(const dir of ['inbound','outbound']){
+    try{
+      const r=await get('/Line/'+encodeURIComponent(line)+'/Route/Sequence/'+dir+'?serviceTypes=Regular&excludeCrowding=true');
+      (r.orderedLineRoutes||[]).forEach(o=>{if(o.naptanIds&&o.naptanIds.length>1)routes.push(o.naptanIds);});
+      (r.stations||[]).forEach(s=>{if(s.id)names[s.id]=s.name;});
+    }catch(e){}
+  }
+  const c={t:Date.now(),routes,names};
+  if(routes.length) fm.writeString(file,JSON.stringify(c));
+  return c;
+}
+function pickRoute(){
+  const p=String(args.widgetParameter||'').trim().toLowerCase();
+  if(p){const r=ROUTES.find(x=>x.name.toLowerCase()===p);if(r)return r;}
+  const slot=autoSlot(Date.now());
+  return ROUTES.find(x=>x.auto===slot)||ROUTES[0];
+}
+async function nextTrains(route){
+  const now=Date.now(),o=route.from,d=route.to,cand=[],rows=[],used=[];
+  o.lines.concat(d.lines).forEach(l=>{if(LIVE_MODES.has(l.mode)&&!cand.some(c=>c.id===l.id))cand.push(l);});
+  for(const l of cand){
+    const s=await lineSeqs(l.id);
+    const pair=findPair(s.routes,o.ids,d.ids);
+    if(!pair) continue;
+    const useV=l.mode==='tube';
+    const base='/Line/'+encodeURIComponent(l.id)+'/Arrivals/';
+    const preds=await get(base+encodeURIComponent(pair.dep));
+    const arrPreds=useV?await get(base+encodeURIComponent(pair.arr)).catch(()=>null):null;
+    const res=classifyRows({preds,arrPreds,routes:s.routes,names:s.names,dep:pair.dep,arr:pair.arr,line:l.id,useVehicles:useV,nowMs:now});
+    res.rows.forEach(r=>{if(r.serves==='yes'&&r.at>=now-30000)rows.push(r);});
+    used.push(l.id);
+  }
+  rows.sort((a,b)=>a.at-b.at);
+  let status='';
+  if(used.length){
+    try{
+      const st=await get('/Line/'+used.join(',')+'/Status');
+      st.forEach(l=>{const cur=currentStatuses(l.lineStatuses,now).filter(s=>statusLevel(s.statusSeverity)!=='ok');
+        if(cur.length&&!status) status=l.name+': '+cur[0].statusSeverityDescription;});
+    }catch(e){}
+  }
+  return {rows,used,status};
+}
+function hhmm(ms){return new Date(ms).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/London'});}
+const C={bg:new Color('#070A10'),ink:new Color('#E9EDF4'),muted:new Color('#9AA4B8'),amber:new Color('#FFB400'),warn:new Color('#FFD28A')};
+function txt(parent,s,font,color,lines){const t=parent.addText(s);t.font=font;t.textColor=color;if(lines)t.lineLimit=lines;t.minimumScaleFactor=0.7;return t;}
+async function main(){
+  const fam=config.widgetFamily||'medium';
+  const lock=fam.indexOf('accessory')===0;
+  const w=new ListWidget();
+  if(!lock){w.backgroundColor=C.bg;w.setPadding(14,14,14,14);}
+  const route=pickRoute();
+  if(!route){
+    txt(w,'Add a route in Tube Times, then copy the widget script again.',Font.systemFont(13),lock?Color.white():C.ink);
+  }else{
+    w.url=APP_URL+'?from='+encodeURIComponent(route.from.id)+'&to='+encodeURIComponent(route.to.id)+'&fn='+encodeURIComponent(route.from.name)+'&tn='+encodeURIComponent(route.to.name);
+    let data=null,err=null;
+    try{data=await nextTrains(route);}catch(e){err=e;}
+    const now=Date.now();
+    const times=data?data.rows.slice(0,3).map(r=>hhmm(r.at)):[];
+    if(fam==='accessoryInline'){
+      txt(w,times.length?route.name+' '+times.join(' '):route.name+': no train',Font.systemFont(12),Color.white());
+    }else if(lock){
+      txt(w,route.name,Font.boldSystemFont(13),Color.white(),1);
+      txt(w,err?'Can’t reach TfL':times.length?times.join('  '):'No train showing',Font.boldSystemFont(15),Color.white(),1);
+      txt(w,data&&data.status?data.status:'Updated '+hhmm(now),Font.systemFont(11),Color.white(),1);
+    }else{
+      txt(w,route.name,Font.boldSystemFont(15),C.ink,1);
+      txt(w,route.from.name+' → '+route.to.name,Font.systemFont(11),C.muted,1);
+      w.addSpacer(6);
+      if(err) txt(w,'Couldn’t reach TfL',Font.boldSystemFont(16),C.warn,2);
+      else if(!data.used.length) txt(w,'No direct train for this route',Font.systemFont(13),C.warn,2);
+      else if(!times.length) txt(w,'No train showing',Font.boldSystemFont(18),C.warn,1);
+      else{
+        txt(w,times[0],Font.boldSystemFont(fam==='small'?30:34),C.amber,1);
+        if(times.length>1) txt(w,'then '+times.slice(1).join(', '),Font.systemFont(13),C.ink,1);
+        const a=data.rows[0].arrAt;
+        if(a&&fam!=='small') txt(w,'Arrives '+route.to.name+' '+(data.rows[0].arrExact?'':'about ')+hhmm(a),Font.systemFont(12),C.muted,1);
+      }
+      w.addSpacer();
+      if(data&&data.status) txt(w,data.status,Font.systemFont(11),C.warn,1);
+      txt(w,'Updated '+hhmm(now),Font.systemFont(10),C.muted,1);
+    }
+    const next=data&&data.rows.length?data.rows[0].at+30000:Infinity;
+    w.refreshAfterDate=new Date(Math.min(next,now+5*60000));
+  }
+  if(config.runsInWidget) Script.setWidget(w);
+  else await w.presentMedium();
+  Script.complete();
+}
+await main();
+</script>
+<script id="appscript">
+const VERSION='7';
+const API='https://api.tfl.gov.uk';
+const RAIL_JOURNEY_MODES='tube,dlr,overground,elizabeth-line,tram,national-rail,walking';
 const SEARCH_MODES='tube,dlr,overground,elizabeth-line,national-rail,tram';
 
-/* ---------- pure logic (tested separately) ---------- */
+/* ---------- pure logic (tested separately; also copied into the widget) ---------- */
 // <logic>
 const LIVE_MODES=new Set(['tube','dlr','overground','elizabeth-line','tram']);
 function cleanName(n){
@@ -247,6 +380,15 @@ function classifyRows(o){
     if(!arrMap.has(v)) arrMap.set(v,[]);
     arrMap.get(v).push(predAt(p,nowMs));
   });
+  // Stations a train going your way calls at straight after dep.
+  const tripNext=new Set();
+  routes.forEach(ids=>{const i=ids.indexOf(o.dep);if(i<0||i+1>=ids.length)return;if(ids.indexOf(o.arr,i+1)>i)tripNext.add(ids[i+1]);});
+  const dirOf=dest=>{
+    if(!dest||!tripNext.size) return 'unknown';
+    const {all}=candRoutes(routes,o.dep,dest);
+    if(!all.length) return dest===o.dep?'terminates':'unknown';
+    return all.some(ids=>tripNext.has(ids[ids.indexOf(o.dep)+1]))?'same':'opposite';
+  };
   const rows=list.map(({p,at,vid})=>{
     const dest=p.destinationNaptanId||'';
     const viaId=findViaId(parseVia(p.towards)||parseVia(p.destinationName),o.names);
@@ -254,7 +396,7 @@ function classifyRows(o){
     const usable=!!vid&&vidCount.get(vid)===1&&haveArr;
     let seenAt=null;
     if(usable){const xs=(arrMap.get(vid)||[]).filter(t=>t-at>=20000&&t-at<=2700000).sort((a,b)=>a-b);if(xs.length)seenAt=xs[0];}
-    return {at,vid,usable,seenAt,v,why,line:p.lineId||line,
+    return {at,vid,usable,seenAt,v,why,line:p.lineId||line,dir:dirOf(dest),destId:dest,viaId,
       dest:cleanName(p.destinationName)||String(p.towards||'').replace(/\s+via\s+.+$/i,'').trim(),
       via:viaDisplay(p.towards)||viaDisplay(p.destinationName),
       plat:p.platformName||'',loc:p.currentLocation||''};
@@ -278,6 +420,15 @@ function classifyRows(o){
     // TfL already predicts a later train at arr but not this one, although this one would get there first.
     if(r.serves==='maybe'&&r.usable&&ride!=null&&horizon&&r.at+ride+120000<horizon){r.serves='no';r.why='notseen';}
     if(r.serves==='yes'&&r.arrAt==null&&ride!=null){r.arrAt=r.at+ride;r.arrExact=false;}
+  });
+  rows.forEach(r=>{if(r.serves==='yes')r.dir='same';});
+  // No destination: judge direction by the platform other trains are using.
+  rows.forEach(r=>{
+    if(r.dir!=='unknown'||!r.plat) return;
+    let same=0,opp=0;
+    rows.forEach(x=>{if(x!==r&&x.plat===r.plat){if(x.dir==='same')same++;else if(x.dir==='opposite')opp++;}});
+    if(same>opp) r.dir='same';
+    else if(opp>same){r.dir='opposite';if(r.serves==='maybe'){r.serves='no';r.why='direction';}}
   });
   return {rows,ride,rideSrc};
 }
@@ -315,13 +466,89 @@ function pickDisamb(dis,stName,cur){
   const stop=c.find(x=>x.place&&/stop/i.test(x.place.placeType||''));
   return (stop||c[0]).parameterValue||null;
 }
+const LEG_LIVE_MODES=new Set(['tube','dlr','overground','elizabeth-line','tram','bus']);
+// The stops a train calls at after dep, up to its destination (or the end of its route).
+function trainPath(routes,dep,arr,dest,viaId,serves){
+  let set=routes.filter(ids=>{const i=ids.indexOf(dep);return i>=0&&i<ids.length-1&&(!dest||ids.lastIndexOf(dest)>i);});
+  if(dest){const term=set.filter(ids=>ids[ids.length-1]===dest);if(term.length)set=term;}
+  if(viaId){const v=set.filter(ids=>ids.indexOf(viaId)>=0);if(v.length)set=v;}
+  if(serves==='yes'){const p=set.filter(ids=>ids.indexOf(arr,ids.indexOf(dep)+1)>0);if(p.length)set=p;}
+  if(!set.length) return null;
+  const ids=set[0],i=ids.indexOf(dep),end=dest?ids.lastIndexOf(dest):ids.length-1;
+  return ids.slice(i+1,end+1);
+}
+function londonParts(ms){
+  const f=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',weekday:'short',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  const p={};f.formatToParts(new Date(ms)).forEach(x=>{p[x.type]=x.value;});
+  return {wd:p.weekday,date:p.year+'-'+p.month+'-'+p.day,mod:((+p.hour)%24)*60+(+p.minute)};
+}
+function dayType(wd){return wd==='Sat'?'sat':wd==='Sun'?'sun':'wk';}
+function autoSlot(ms){const h=londonParts(ms).mod/60;return h>=4&&h<12?'am':'pm';}
+// Gaps between consecutive confirmed trains in the next 25 minutes, skipping any pair with an unconfirmed train between.
+function gapSamples(rows,nowMs){
+  const list=(rows||[]).filter(r=>r.serves!=='no'&&r.dir!=='opposite'&&r.at>=nowMs-30000&&r.at<=nowMs+25*60000).sort((a,b)=>a.at-b.at);
+  const out=[];
+  for(let i=0;i+1<list.length;i++){
+    const a=list[i],b=list[i+1];
+    if(a.serves!=='yes'||b.serves!=='yes') continue;
+    const g=Math.round((b.at-a.at)/1000);
+    if(g>=30&&g<=3600) out.push([Math.round(a.at/60000),g]);
+  }
+  return out;
+}
+function addGapSamples(store,samples,nowMs){
+  samples.forEach(([m,g])=>{const p=londonParts(m*60000);store[m]=[g,p.mod,dayType(p.wd),p.date];});
+  const cutoff=Math.round(nowMs/60000)-42*1440;
+  Object.keys(store).forEach(k=>{if(+k<cutoff)delete store[k];});
+  const keys=Object.keys(store);
+  if(keys.length>3000) keys.map(Number).sort((a,b)=>a-b).slice(0,keys.length-3000).forEach(k=>{delete store[k];});
+  return store;
+}
+// Typical gap around this time of day on the same kind of day (weekday, Saturday or Sunday), from earlier days only.
+function gapStats(store,nowMs){
+  const n=londonParts(nowMs),dt=dayType(n.wd),gaps=[],days=new Set();
+  Object.keys(store||{}).forEach(k=>{
+    const e=store[k]; if(!Array.isArray(e)||e[2]!==dt||e[3]===n.date) return;
+    let d=Math.abs(e[1]-n.mod); d=Math.min(d,1440-d);
+    if(d>20) return;
+    gaps.push(e[0]); days.add(e[3]);
+  });
+  if(days.size<3||gaps.length<6) return {ready:false,days:days.size};
+  gaps.sort((a,b)=>a-b);
+  const q=f=>gaps[Math.min(gaps.length-1,Math.round(f*(gaps.length-1)))];
+  return {ready:true,lo:q(0.25),hi:q(0.75),days:days.size,n:gaps.length};
+}
+// Planned works starting in the next 7 days, from TfL's date-range line status.
+function futureWorks(lines,nowMs){
+  const out=[],seen=new Set();
+  (lines||[]).forEach(l=>(l.lineStatuses||[]).forEach(s=>{
+    if(statusLevel(s.statusSeverity)==='ok') return;
+    const vp=(s.validityPeriods||[]).filter(v=>{const f=Date.parse(v.fromDate),t=Date.parse(v.toDate);return f>nowMs&&f<nowMs+7*864e5&&t>f;});
+    if(!vp.length) return;
+    const key=l.id+'|'+(s.reason||s.statusSeverityDescription);
+    if(seen.has(key)) return; seen.add(key);
+    out.push({line:l.id,name:l.name,mode:l.modeName||'',desc:s.statusSeverityDescription,reason:s.reason||'',
+      from:Math.min(...vp.map(v=>Date.parse(v.fromDate))),to:Math.max(...vp.map(v=>Date.parse(v.toDate)))});
+  }));
+  return out.sort((a,b)=>a.from-b.from);
+}
+function busyLabel(p){return p<0.3?'quiet':p<0.6?'fairly busy':p<0.9?'busy':'very busy';}
+function normPostcode(s){const t=String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'');if(t.length<5||t.length>7)return '';return t.slice(0,-3)+' '+t.slice(-3);}
+function validPostcode(s){return /^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$/.test(normPostcode(s));}
 // </logic>
 
 /* ---------- storage ---------- */
-const LS_KEY='tubetimes.routes.v1';
-function loadStore(){try{const s=JSON.parse(localStorage.getItem(LS_KEY));if(s&&Array.isArray(s.routes))return s;}catch(e){}return {routes:[]};}
+const LS_KEY='tubetimes.routes.v1', GAPS_KEY='tubetimes.gaps.v1';
+function loadStore(){
+  let s=null;try{s=JSON.parse(localStorage.getItem(LS_KEY));}catch(e){}
+  if(!s||!Array.isArray(s.routes)) s={routes:[]};
+  s.settings=Object.assign({home:'',work:'',buses:true},s.settings||{});
+  return s;
+}
 function saveStore(){try{localStorage.setItem(LS_KEY,JSON.stringify(store));}catch(e){}}
 let store=loadStore();
+function loadGaps(){try{return JSON.parse(localStorage.getItem(GAPS_KEY))||{};}catch(e){return {};}}
+function saveGaps(g){try{localStorage.setItem(GAPS_KEY,JSON.stringify(g));}catch(e){}}
 
 /* ---------- TfL ---------- */
 class TflError extends Error{constructor(status,message){super(message);this.status=status;}}
@@ -343,11 +570,7 @@ function tflMemo(path,ttl){
   const p=tfl(path); memo.set(path,{t:Date.now(),p}); p.catch(()=>memo.delete(path));
   return p;
 }
-function nightWindow(ms){
-  const f=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',weekday:'short',hour:'2-digit',hourCycle:'h23'});
-  const p={};f.formatToParts(new Date(ms)).forEach(x=>{p[x.type]=x.value;});
-  return (p.weekday==='Sat'||p.weekday==='Sun')&&(+p.hour)%24<6;
-}
+function nightWindow(ms){const p=londonParts(ms);return (p.wd==='Sat'||p.wd==='Sun')&&p.mod<360;}
 async function fetchSeqType(line,type){
   const key='tubetimes.seq.'+line+'.'+type;
   try{const c=JSON.parse(localStorage.getItem(key));if(c&&Date.now()-c.t<7*864e5&&Array.isArray(c.routes)&&(c.routes.length||type!=='Regular'))return c;}catch(e){}
@@ -363,7 +586,7 @@ async function fetchSeqType(line,type){
     (d.stations||[]).forEach(s=>{if(s.id)names[s.id]=s.name;});
     (d.stopPointSequences||[]).forEach(q=>(q.stopPoint||[]).forEach(s=>{if(s.id&&!names[s.id])names[s.id]=s.name;}));
   });
-  if(type==='Regular'&&!routes.length) throw new TflError(0,'TfL sent no route data for the '+lineNameOf(line)+'.');
+  if(type==='Regular'&&!routes.length) throw new TflError(0,'TfL sent no route data for '+lineNameOf(line)+'.');
   const c={t:Date.now(),routes,names,lineName};
   try{localStorage.setItem(key,JSON.stringify(c));}catch(e){}
   return c;
@@ -390,8 +613,7 @@ async function resolveStation(st){
   try{sp=await tfl('/StopPoint/'+encodeURIComponent(st.id));}
   catch(e){
     const r=await tfl('/StopPoint/Search',{query:cleanName(st.name),modes:SEARCH_MODES,maxResults:10}).catch(()=>null);
-    const ms=(r&&r.matches)||[];
-    const m=ms.find(x=>normName(x.name)===normName(st.name));
+    const m=((r&&r.matches)||[]).find(x=>normName(x.name)===normName(st.name));
     if(!m) throw new TflError(e.status,'Couldn’t load details for '+cleanName(st.name)+' ('+(e.status||'no connection')+'). Tap Refresh, or edit the route.');
     sp=await tfl('/StopPoint/'+encodeURIComponent(m.id));
     if(!st.ics&&m.icsId) st.ics=m.icsId;
@@ -423,9 +645,10 @@ function stationParams(st){
   if(!out.length) out.push(st.id);
   return [...new Set(out)];
 }
-async function planOnce(f,t,o,d,extra){
+function journeyModes(buses){return RAIL_JOURNEY_MODES+(buses?',bus':'');}
+async function planOnce(f,t,o,d,extra,modes){
   const url=new URL(API+'/Journey/JourneyResults/'+encodeURIComponent(f)+'/to/'+encodeURIComponent(t));
-  url.searchParams.set('mode',JOURNEY_MODES);
+  url.searchParams.set('mode',modes);
   Object.entries(extra).forEach(([k,v])=>url.searchParams.set(k,v));
   let r;
   try{r=await fetch(url.toString(),{cache:'no-store'});}catch(e){throw new TflError(0,'Couldn’t reach TfL. Check your connection.');}
@@ -437,14 +660,27 @@ async function planOnce(f,t,o,d,extra){
   const dj=await r.json();
   return {status:200,journeys:dj.journeys||[]};
 }
-async function planJourneys(o,d){
+async function planJourneys(o,d,opt){
+  const modes=journeyModes(opt.buses);
+  let placeErr=null;
+  if(opt.fromPC||opt.toPC){
+    const f=opt.fromPC?opt.fromPC.replace(/\s/g,''):stationParams(o)[0], t=opt.toPC?opt.toPC.replace(/\s/g,''):stationParams(d)[0];
+    let extra={includeAlternativeRoutes:'true'};
+    for(let k=0;k<2;k++){
+      const res=await planOnce(f,t,o,d,extra,modes);
+      if(res.status===200&&res.journeys.length) return {journeys:res.journeys,doorToDoor:true};
+      if(res.status===400&&extra.includeAlternativeRoutes){extra={};continue;}
+      if(res.status===429) throw new TflError(429,'TfL is limiting requests (429). Wait a minute, then tap Refresh.');
+      placeErr=res.status===200?'no journeys':res.status; break;
+    }
+  }
   const A=stationParams(o),B=stationParams(d),n=Math.max(A.length,B.length);
   let last=0;
   for(let i=0;i<n;i++){
     let f=A[Math.min(i,A.length-1)],t=B[Math.min(i,B.length-1)],extra={includeAlternativeRoutes:'true'};
     for(let k=0;k<3;k++){
-      const res=await planOnce(f,t,o,d,extra);
-      if(res.status===200) return res.journeys;
+      const res=await planOnce(f,t,o,d,extra,modes);
+      if(res.status===200) return {journeys:res.journeys,doorToDoor:false,placeErr};
       if(res.status===400&&extra.includeAlternativeRoutes){extra={};continue;}
       if(res.status===300&&res.nf&&res.nt&&(res.nf!==f||res.nt!==t)){f=res.nf;t=res.nt;continue;}
       last=res.status;break;
@@ -457,20 +693,22 @@ async function planJourneys(o,d){
   throw new TflError(last,'TfL journey planner error ('+last+').');
 }
 const planMem=new Map();
-function fetchJourneys(o,d,force){
-  const key=stationParams(o)[0]+'>'+stationParams(d)[0];
+function fetchJourneys(o,d,force,opt){
+  const key=stationParams(o)[0]+'>'+stationParams(d)[0]+'|'+(opt.fromPC||'')+'|'+(opt.toPC||'')+'|'+(opt.buses?1:0);
   const h=planMem.get(key);
   if(!force&&h&&Date.now()-h.t<180000) return h.p;
-  const p=planJourneys(o,d); planMem.set(key,{t:Date.now(),p}); p.catch(()=>planMem.delete(key));
+  const p=planJourneys(o,d,opt); planMem.set(key,{t:Date.now(),p}); p.catch(()=>planMem.delete(key));
   return p;
 }
+const slimPred=p=>({vehicleId:p.vehicleId,lineId:p.lineId,platformName:p.platformName,destinationNaptanId:p.destinationNaptanId,destinationName:p.destinationName,towards:p.towards,expectedArrival:p.expectedArrival,timeToStation:p.timeToStation,currentLocation:p.currentLocation});
 async function legTrains(line,mode,dep,arr,rideHintSec,nowMs){
   const seq=await getSeqs(line);
-  const useV=mode==='tube';
+  const useV=mode==='tube'||mode==='bus';
   const base='/Line/'+encodeURIComponent(line)+'/Arrivals/';
   const [preds,arrPreds]=await Promise.all([tflMemo(base+encodeURIComponent(dep)),useV?tflMemo(base+encodeURIComponent(arr)).catch(()=>null):null]);
   const res=classifyRows({preds,arrPreds,routes:seq.routes,names:seq.names,dep,arr,line,rideHintSec,useVehicles:useV,nowMs});
   res.lineName=seq.lineName||lineNameOf(line);
+  res.raw={line,dep,arr,preds:(preds||[]).map(slimPred),arrPreds:arrPreds?arrPreds.map(slimPred):null};
   return res;
 }
 async function loadStatus(ids,nowMs){
@@ -480,16 +718,32 @@ async function loadStatus(ids,nowMs){
   const rank={closed:3,bad:2,warn:1}, m={};
   (arr||[]).forEach(l=>{
     const cur=currentStatuses(l.lineStatuses,nowMs).filter(s=>statusLevel(s.statusSeverity)!=='ok');
-    if(!cur.length){m[l.id]={level:'ok',name:l.name};return;}
+    if(!cur.length){m[l.id]={level:'ok',name:l.name,mode:l.modeName||''};return;}
     cur.sort((a,b)=>rank[statusLevel(b.statusSeverity)]-rank[statusLevel(a.statusSeverity)]);
-    m[l.id]={level:statusLevel(cur[0].statusSeverity),desc:cur[0].statusSeverityDescription,reasons:[...new Set(cur.map(s=>s.reason).filter(Boolean))],name:l.name};
+    m[l.id]={level:statusLevel(cur[0].statusSeverity),desc:cur[0].statusSeverityDescription,reasons:[...new Set(cur.map(s=>s.reason).filter(Boolean))],name:l.name,mode:l.modeName||''};
   });
   return m;
+}
+async function loadWorks(ids,nowMs){
+  ids=[...new Set(ids.filter(Boolean))].sort();
+  if(!ids.length) return [];
+  const day=ms=>new Date(ms).toISOString().slice(0,10);
+  const arr=await tflMemo('/Line/'+ids.map(encodeURIComponent).join(',')+'/Status/'+day(nowMs)+'/to/'+day(nowMs+8*864e5),1800000);
+  return futureWorks(arr,nowMs);
+}
+async function loadBusy(naptan){
+  if(!/^940G/.test(naptan||'')) return null;
+  try{
+    const r=await tflMemo('/crowding/'+encodeURIComponent(naptan)+'/Live',300000);
+    if(!r||r.dataAvailable===false||typeof r.percentageOfBaseline!=='number') return null;
+    return r.percentageOfBaseline;
+  }catch(e){return null;}
 }
 
 /* ---------- route data ---------- */
 function pt(p){return (p&&p.naptanId)||'';}
 function legLineName(l){const o=l&&l.routeOptions&&l.routeOptions[0];return (o&&o.lineIdentifier&&o.lineIdentifier.name)||(o&&o.name)||(l&&l.mode&&l.mode.name)||'';}
+function legMode(l){return (l&&l.mode&&l.mode.id)||'';}
 async function evalJourney(j,ctx){
   const legs=j.legs||[], tIdx=[];
   legs.forEach((l,i)=>{if(!isWalk(l))tIdx.push(i);});
@@ -497,8 +751,8 @@ async function evalJourney(j,ctx){
   if(!tIdx.length){out.est=ctx.nowMs+(j.duration||0)*60000;return out;}
   const F=legs[tIdx[0]]; out.F=F;
   const pre=legs.slice(0,tIdx[0]).reduce((a,l)=>a+(l.duration||0),0)*60000;
-  const line=legLine(F),mode=F.mode&&F.mode.id,dep=pt(F.departurePoint),arr=pt(F.arrivalPoint);
-  Object.assign(out,{line,lineName:legLineName(F),depName:cleanName(F.departurePoint&&F.departurePoint.commonName),arrName:cleanName(F.arrivalPoint&&F.arrivalPoint.commonName)});
+  const line=legLine(F),mode=legMode(F),dep=pt(F.departurePoint),arr=pt(F.arrivalPoint);
+  Object.assign(out,{line,mode,lineName:legLineName(F),depName:cleanName(F.departurePoint&&F.departurePoint.commonName),arrName:cleanName(F.arrivalPoint&&F.arrivalPoint.commonName)});
   out.direct=tIdx.length===1&&ctx.direct.some(x=>x.line===line&&x.dep===dep&&x.arr===arr);
   const timetable=()=>{
     out.kind='timetable';
@@ -506,13 +760,12 @@ async function evalJourney(j,ctx){
     out.est=isFinite(e)?e:null; out.firstAt=isFinite(s)?s:null;
     return out;
   };
-  if(!LIVE_MODES.has(mode)||!line||!dep||!arr) return timetable();
+  if(!LEG_LIVE_MODES.has(mode)||!line||!dep||!arr) return timetable();
   let res;
   try{res=await legTrains(line,mode,dep,arr,ctx.hint(line,dep,arr)||(F.duration||0)*60,ctx.nowMs);}catch(e){return timetable();}
-  out.kind='live'; out.rows=res.rows;
+  out.kind='live'; out.rows=res.rows; out.raw=res.raw;
   const t=firstYes(res.rows,ctx.nowMs,ctx.nowMs+pre); out.train=t;
   if(!t){
-    // Trains are running but none is predicted late enough to catch after the walk: live times don't reach that far.
     if(res.rows.some(r=>r.serves==='yes')){
       out.kind='estimate';
       let dur=plannerDiff(j.arrivalDateTime,j.startDateTime);
@@ -529,12 +782,16 @@ async function evalJourney(j,ctx){
   out.est=(t.arrAt!=null?t.arrAt:t.at)+rest;
   return out;
 }
+function boardKey(b){return b.lines.map(l=>l.line+':'+l.dep+'>'+l.arr).sort().join(',');}
 async function computeRoute(route,reversed,opts){
   opts=opts||{};
   const nowMs=Date.now();
   const [o,d]=await Promise.all([resolveStation(reversed?route.to:route.from),resolveStation(reversed?route.from:route.to)]);
-  saveStore();
-  const out={o,d,nowMs,board:null,cards:[],status:{},boardErr:null,planErr:null,direct:[]};
+  if(!route.temp) saveStore();
+  const fp=(reversed?route.toPlace:route.fromPlace)||'', tp=(reversed?route.fromPlace:route.toPlace)||'';
+  const fromPC=fp?store.settings[fp]||'':'', toPC=tp?store.settings[tp]||'':'';
+  const out={o,d,nowMs,fp:fromPC?fp:'',tp:toPC?tp:'',board:null,cards:[],status:{},works:[],busy:null,gaps:null,walkTo:null,walkFrom:null,
+    boardErr:null,planErr:null,placeErr:null,doorToDoor:false,direct:[],raw:[],journeys:[]};
   const cand=[];
   o.lines.concat(d.lines).forEach(l=>{if(LIVE_MODES.has(l.mode)&&!cand.some(c=>c.id===l.id))cand.push(l);});
   const seqs=await Promise.all(cand.map(l=>getSeqs(l.id).catch(e=>{out.boardErr=e;return null;})));
@@ -542,15 +799,29 @@ async function computeRoute(route,reversed,opts){
   cand.forEach((l,i)=>{const s=seqs[i];if(!s)return;const pr=findPair(s.routes,o.ids,d.ids);
     if(pr)direct.push({line:l.id,mode:l.mode,dep:pr.dep,arr:pr.arr,lineName:s.lineName||lineNameOf(l.id)});});
   out.direct=direct;
-  let journeys=[];
-  if(opts.cards||!direct.length){try{journeys=await fetchJourneys(o,d,opts.force);}catch(e){out.planErr=e;}}
+  let plan={journeys:[]};
+  if(opts.cards||!direct.length){
+    try{plan=await fetchJourneys(o,d,opts.force,{fromPC,toPC,buses:!!store.settings.buses});}catch(e){out.planErr=e;}
+  }
+  const journeys=plan.journeys||[];
+  out.placeErr=plan.placeErr||null; out.doorToDoor=!!plan.doorToDoor;
+  out.journeys=journeys.map(j=>({start:j.startDateTime,arrive:j.arrivalDateTime,legs:(j.legs||[]).map(l=>({mode:legMode(l),line:legLine(l),from:pt(l.departurePoint),to:pt(l.arrivalPoint),min:l.duration,dep:l.departureTime}))}));
   const hint=(line,dep,arr)=>{for(const j of journeys)for(const l of (j.legs||[]))
     if(legLine(l)===line&&pt(l.departurePoint)===dep&&pt(l.arrivalPoint)===arr&&l.duration>0)return l.duration*60;return null;};
+  if(plan.doorToDoor){
+    for(const j of journeys){
+      const legs=j.legs||[],ti=[];legs.forEach((l,i)=>{if(!isWalk(l))ti.push(i);});
+      if(!ti.length) continue;
+      const F=legs[ti[0]],Z=legs[ti[ti.length-1]];
+      if(fromPC&&out.walkTo==null&&direct.some(x=>x.dep===pt(F.departurePoint))) out.walkTo=legs.slice(0,ti[0]).reduce((a,l)=>a+(l.duration||0),0);
+      if(toPC&&out.walkFrom==null&&direct.some(x=>x.arr===pt(Z.arrivalPoint))) out.walkFrom=legs.slice(ti[ti.length-1]+1).reduce((a,l)=>a+(l.duration||0),0);
+    }
+  }
   const ctx={direct,hint,nowMs};
   if(direct.length){
     const res=await Promise.all(direct.map(x=>legTrains(x.line,x.mode,x.dep,x.arr,hint(x.line,x.dep,x.arr),nowMs).catch(e=>{out.boardErr=e;return null;})));
     const rows=[];
-    res.forEach((r,i)=>{if(r)r.rows.forEach(row=>rows.push(Object.assign(row,{line:direct[i].line,lineName:direct[i].lineName})));});
+    res.forEach((r,i)=>{if(!r)return;out.raw.push(r.raw);r.rows.forEach(row=>rows.push(Object.assign(row,{line:direct[i].line,lineName:direct[i].lineName})));});
     rows.sort((a,b)=>a.at-b.at);
     out.board={kind:'direct',lines:direct,rows,failed:res.filter(r=>!r).length,depName:cleanName(o.name),arrName:cleanName(d.name)};
   }
@@ -558,53 +829,76 @@ async function computeRoute(route,reversed,opts){
   if(journeys.length){
     const seen=new Set(),uniq=[];
     journeys.forEach(j=>{const s=journeySig(j);if(!seen.has(s)){seen.add(s);uniq.push(j);}});
-    evals=await Promise.all(uniq.slice(0,8).map(j=>evalJourney(j,ctx).catch(()=>null)));
-    evals=evals.filter(Boolean);
+    evals=(await Promise.all(uniq.slice(0,8).map(j=>evalJourney(j,ctx).catch(()=>null)))).filter(Boolean);
   }
   if(!direct.length){
-    const b=evals.filter(e=>e.kind==='live'&&e.rows).sort(byEst)[0];
+    const b=evals.filter(e=>e.kind==='live'&&e.rows&&LIVE_MODES.has(e.mode)).sort(byEst)[0];
     if(b){
       const nxt=b.legs.slice(b.legs.indexOf(b.F)+1).find(l=>!isWalk(l));
-      out.board={kind:'firstleg',lines:[{line:b.line,lineName:b.lineName}],rows:b.rows.map(r=>Object.assign(r,{line:b.line,lineName:b.lineName})),failed:0,
-        depName:b.depName,arrName:b.arrName,next:nxt?'then change to the '+lineLabel(legLineName(nxt)):''};
+      const dep=pt(b.F.departurePoint),arr=pt(b.F.arrivalPoint);
+      out.board={kind:'firstleg',lines:[{line:b.line,lineName:b.lineName,dep,arr,mode:b.mode}],rows:b.rows.map(r=>Object.assign(r,{line:b.line,lineName:b.lineName})),failed:0,
+        depName:b.depName,arrName:b.arrName,next:nxt?'then change to the '+legName(nxt):''};
+      if(b.raw) out.raw.push(b.raw);
     }
   }
   if(opts.cards){
     let dcard=evals.find(c=>c.direct)||null;
     const others=evals.filter(c=>!c.direct).sort(byEst).slice(0,3);
     if(!dcard&&out.board&&out.board.kind==='direct'){
-      const t=firstYes(out.board.rows,nowMs);
+      const t=firstYes(out.board.rows,nowMs,nowMs+(out.walkTo||0)*60000);
       const dl=(t&&direct.find(x=>x.line===t.line))||direct[0];
-      dcard={synthetic:true,direct:true,sig:'direct',kind:'live',train:t,est:t&&t.arrAt!=null?t.arrAt:null,lineIds:[dl.line],
-        line:dl.line,lineName:dl.lineName,depName:cleanName(o.name),arrName:cleanName(d.name),legs:[]};
+      dcard={synthetic:true,direct:true,sig:'direct',kind:'live',train:t,est:t&&t.arrAt!=null?t.arrAt+(out.walkFrom||0)*60000:null,lineIds:[dl.line],
+        line:dl.line,mode:dl.mode,lineName:dl.lineName,depName:cleanName(o.name),arrName:cleanName(d.name),legs:[]};
     }
     out.cards=(dcard?[dcard]:[]).concat(others).sort(byEst);
     const ids=new Set();
     (out.board?out.board.lines:[]).forEach(l=>ids.add(l.line));
     out.cards.forEach(c=>(c.lineIds||[]).forEach(x=>ids.add(x)));
-    try{out.status=await loadStatus([...ids],nowMs);}catch(e){out.status={};}
+    const [st,busy]=await Promise.all([loadStatus([...ids],nowMs).catch(()=>({})),out.board?loadBusy(out.board.lines[0].dep):null]);
+    out.status=st; out.busy=busy;
+  }
+  if(out.board) out.works=await loadWorks(out.board.lines.map(l=>l.line),nowMs).catch(()=>[]);
+  if(out.board&&out.board.kind==='direct'){
+    const key=boardKey(out.board),g=loadGaps(),entry=g[key]||{};
+    out.gaps=gapStats(entry,nowMs);
+    g[key]=addGapSamples(entry,gapSamples(out.board.rows,nowMs),nowMs);
+    saveGaps(g);
   }
   return out;
 }
 
 /* ---------- helpers ---------- */
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const LINE_COLOURS={bakerloo:'#B36305',central:'#E32017',circle:'#FFD300',district:'#00782A','hammersmith-city':'#F3A9BB',jubilee:'#7B8085',metropolitan:'#9B0056',northern:'#1A1A1A',piccadilly:'#003688',victoria:'#0098D4','waterloo-city':'#76D0BD',dlr:'#00A4A7',elizabeth:'#6950A1','elizabeth-line':'#6950A1',lioness:'#FA7B05',mildmay:'#0071CE',windrush:'#ED1B00',weaver:'#832F5B',suffragette:'#5BBD72',liberty:'#676767',tram:'#5FB526','national-rail':'#444444'};
+const LINE_COLOURS={bakerloo:'#B36305',central:'#E32017',circle:'#FFD300',district:'#00782A','hammersmith-city':'#F3A9BB',jubilee:'#7B8085',metropolitan:'#9B0056',northern:'#1A1A1A',piccadilly:'#003688',victoria:'#0098D4','waterloo-city':'#76D0BD',dlr:'#00A4A7',elizabeth:'#6950A1','elizabeth-line':'#6950A1',lioness:'#FA7B05',mildmay:'#0071CE',windrush:'#ED1B00',weaver:'#832F5B',suffragette:'#5BBD72',liberty:'#676767',tram:'#5FB526','national-rail':'#444444',bus:'#DC241F'};
 const LINE_NAMES={bakerloo:'Bakerloo',central:'Central',circle:'Circle',district:'District','hammersmith-city':'Hammersmith & City',jubilee:'Jubilee',metropolitan:'Metropolitan',northern:'Northern',piccadilly:'Piccadilly',victoria:'Victoria','waterloo-city':'Waterloo & City',dlr:'DLR',elizabeth:'Elizabeth line',liberty:'Liberty',lioness:'Lioness',mildmay:'Mildmay',suffragette:'Suffragette',weaver:'Weaver',windrush:'Windrush',tram:'Tram'};
 function lineNameOf(id){return LINE_NAMES[id]||id;}
 function lineLabel(name){name=String(name||'');return /\bline$/i.test(name)||/^dlr$/i.test(name)||/tram/i.test(name)?name:name+' line';}
+function nameOf(mode,name){return mode==='bus'?'Bus '+name:lineLabel(name);}
+function legName(l){return nameOf(legMode(l),legLineName(l));}
 function textOn(hex){const n=parseInt(hex.slice(1),16),r=n>>16,g=(n>>8)&255,b=n&255;return (0.299*r+0.587*g+0.114*b)>160?'#101010':'#FFFFFF';}
 function chip(id,name){const c=LINE_COLOURS[id]||'#555B66';return '<span class="chip" style="background:'+c+';color:'+textOn(c)+'">'+esc(name||lineNameOf(id))+'</span>';}
+function legChip(l){const m=legMode(l);return m==='bus'?chip('bus','Bus '+legLineName(l)):chip(legLine(l)||m,legLineName(l));}
 function clock(ms){return new Date(ms).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/London'});}
+function dayName(ms){return new Date(ms).toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',timeZone:'Europe/London'});}
+function dayRange(a,b){const x=dayName(a),y=dayName(b-60000);return x===y?x:x+' – '+y;}
 function minsFromNow(ms,now){return Math.max(0,Math.round((ms-now)/60000));}
+function placeWord(p){return p==='work'?'work':'home';}
 
 /* ---------- state ---------- */
-const S={view:'home',route:null,reversed:false,loading:false,err:null,data:null,updated:null,open:{},showHidden:false,confirmDel:false,token:0,glance:{},form:null};
+const S={view:'home',route:null,reversed:false,loading:false,err:null,data:null,updated:null,open:{},showHidden:false,confirmDel:false,token:0,
+  glance:{},form:null,homeEdit:false,confirmId:null,trainOpen:null,trainDetail:{},copied:null,copyText:null,widget:null,settingsMsg:''};
 const $app=document.getElementById('app');
 
 /* ---------- views ---------- */
 function homeView(){
   const now=Date.now();
+  const sub=r=>'<div class="sub">'+esc(cleanName(r.from.name))+' → '+esc(cleanName(r.to.name))+'</div>';
+  if(S.homeEdit&&store.routes.length){
+    const rows=store.routes.map(r=>'<div class="route editrow"><span><span class="name">'+esc(r.name)+'</span>'+sub(r)+'</span>'+
+      (S.confirmId===r.id?'<span class="delconfirm"><button class="btn danger" data-act="delhome" data-id="'+esc(r.id)+'">Delete</button><button class="btn" data-act="delhomeno">Keep</button></span>':
+        '<button class="btn danger" data-act="askdel" data-id="'+esc(r.id)+'">Delete</button>')+'</div>').join('');
+    return '<div class="top"><h1>Tube Times</h1><button class="btn primary" data-act="homeedit">Done</button></div><div class="stack">'+rows+'</div>';
+  }
   const cards=store.routes.map(r=>{
     const g=S.glance[r.id];
     let right='<span class="glance"><small>Loading…</small></span>';
@@ -614,12 +908,22 @@ function homeView(){
       else if(g.at==null) right='<span class="glance"><small>Next train</small><b class="none">None showing</b></span>';
       else right='<span class="glance"><small>Next train</small><b>'+esc(minsLabel((g.at-now)/1000))+'</b>'+(g.change?'<small>change at '+esc(g.change)+'</small>':'')+'</span>';
     }
-    return '<button class="route" data-act="open" data-id="'+esc(r.id)+'"><span><span class="name">'+esc(r.name)+'</span><div class="sub">'+esc(cleanName(r.from.name))+' → '+esc(cleanName(r.to.name))+'</div></span>'+right+'</button>';
+    const works=g&&g.works?'<span class="worknote">Planned works '+esc(dayName(g.works))+'</span>':'';
+    return '<button class="route" data-act="open" data-id="'+esc(r.id)+'"><span><span class="name">'+esc(r.name)+'</span>'+sub(r)+works+'</span>'+right+'</button>';
   }).join('');
-  return '<div class="top"><h1>Tube Times</h1><button class="btn primary" data-act="add">Add route</button></div>'+
+  return '<div class="top"><h1>Tube Times</h1>'+(store.routes.length?'<button class="btn ghost" data-act="homeedit">Edit</button>':'')+'</div>'+
+    '<div class="actions"><button class="btn primary" data-act="quick">Check a trip</button><button class="btn" data-act="add">Add route</button></div>'+
     (store.routes.length?'<div class="stack">'+cards+'</div>':
-     '<div class="empty"><p>Save the trips you make most, like home to work and back, then tap one to see which trains are really coming.</p><p>Tip: add this page to your Home Screen before saving routes, so they stay on your phone.</p><button class="btn primary" data-act="add">Add your first route</button></div>')+
-    '<p class="foot">Live times from Transport for London. Saved routes stay on this device.</p>';
+     '<div class="empty"><p>Save the trips you make most, like home to work and back, then tap one to see which trains are really coming. Use Check a trip for a one-off journey.</p><p>Tip: add this page to your Home Screen before saving routes, so they stay on your phone.</p></div>')+
+    '<div class="bottom-actions"><button class="btn ghost" data-act="settings">Settings</button></div>'+
+    '<p class="foot">Live times from Transport for London. Saved routes stay on this device.<br>Version '+VERSION+'</p>';
+}
+function placeSelect(id,label,val,stName){
+  const s=store.settings, opts=[['','The station'+(stName?' ('+cleanName(stName)+')':'')]];
+  if(s.home) opts.push(['home','Home ('+s.home+')']);
+  if(s.work) opts.push(['work','Work ('+s.work+')']);
+  if(opts.length===1) return '';
+  return '<div class="field"><label for="'+id+'">'+label+'</label><select id="'+id+'">'+opts.map(o=>'<option value="'+o[0]+'"'+(o[0]===(val||'')?' selected':'')+'>'+esc(o[1])+'</option>').join('')+'</select></div>';
 }
 function formView(){
   const f=S.form;
@@ -632,14 +936,51 @@ function formView(){
   };
   const defName=(f.from&&f.to)?cleanName(f.from.name)+' → '+cleanName(f.to.name):'';
   const defBack=(f.from&&f.to)?cleanName(f.to.name)+' → '+cleanName(f.from.name):'';
-  const adding=f.mode==='add';
-  return '<div class="top"><h1 class="small">'+(adding?'New route':'Edit route')+'</h1><button class="btn" data-act="cancel">Cancel</button></div>'+
-    picker('from','From')+picker('to','To')+
-    '<div class="field"><label for="name1">Name'+(adding?' (optional)':'')+'</label><input type="text" id="name1" value="'+esc(f.name1)+'" placeholder="'+esc(defName||'e.g. To work')+'"></div>'+
+  const adding=f.mode==='add', quick=f.mode==='quick';
+  const hasPlaces=store.settings.home||store.settings.work;
+  const places=hasPlaces?placeSelect('fromPlace','Start from',f.fromPlace,f.from&&f.from.name)+placeSelect('toPlace','Finish at',f.toPlace,f.to&&f.to.name):
+    '<p class="note">Add your home and work postcodes in Settings to get door-to-door times.</p>';
+  const auto=quick?'':'<div class="field"><label for="auto">Open this route automatically</label><select id="auto">'+
+    [['','No'],['am','In the morning (4am to noon)'],['pm','In the afternoon and evening']].map(o=>'<option value="'+o[0]+'"'+(o[0]===(f.auto||'')?' selected':'')+'>'+o[1]+'</option>').join('')+
+    '</select><small>When you open Tube Times at that time of day, it goes straight to this route.</small></div>';
+  return '<div class="top"><h1 class="small">'+(quick?'Check a trip':adding?'New route':'Edit route')+'</h1><button class="btn" data-act="cancel">Cancel</button></div>'+
+    picker('from','From station')+picker('to','To station')+places+
+    (quick?'<div id="form-err" class="hint" role="alert"></div><button class="btn primary" data-act="save">Show trains</button><p class="note">This trip isn’t saved. You can save it from the next screen.</p>':
+    '<div class="field"><label for="name1">Name'+(adding?' (optional)':'')+'</label><input type="text" id="name1" value="'+esc(f.name1)+'" placeholder="'+esc(defName||'e.g. To work')+'"></div>'+auto+
     (adding?'<label class="check"><input type="checkbox" id="both"'+(f.both?' checked':'')+'> Also save the return trip</label>'+
       (f.both?'<div class="field"><label for="name2">Return name (optional)</label><input type="text" id="name2" value="'+esc(f.name2)+'" placeholder="'+esc(defBack||'e.g. To home')+'"></div>':''):'')+
     '<div id="form-err" class="hint" role="alert"></div>'+
-    '<button class="btn primary" data-act="save">'+(adding?'Save route':'Save changes')+'</button>';
+    '<button class="btn primary" data-act="save">'+(adding?'Save route':'Save changes')+'</button>');
+}
+function settingsView(){
+  const s=store.settings;
+  return '<div class="top"><h1 class="small">Settings</h1><button class="btn" data-act="back">Done</button></div>'+
+    '<div class="field"><label for="pc-home">Home postcode</label><input type="text" id="pc-home" value="'+esc(s.home)+'" placeholder="e.g. NW3 1AB" autocapitalize="characters" autocomplete="postal-code"></div>'+
+    '<div class="field"><label for="pc-work">Work postcode</label><input type="text" id="pc-work" value="'+esc(s.work)+'" placeholder="e.g. W1T 1AA" autocapitalize="characters"><small>Used for door-to-door times. Your postcodes stay on this phone and are only sent to TfL to plan your trips. After saving, set Start from and Finish at on each route with Edit.</small></div>'+
+    '<label class="check"><input type="checkbox" id="buses"'+(s.buses?' checked':'')+'> Include buses in other ways to get there</label>'+
+    '<div id="settings-err" class="hint" role="alert">'+esc(S.settingsMsg)+'</div>'+
+    '<button class="btn primary" data-act="savesettings">Save settings</button>'+
+    '<h2 class="section-title">Widget</h2><p class="section-sub">Show your next train on your Home Screen or Lock Screen.</p>'+
+    '<button class="btn" data-act="widget">Set up the widget</button>'+
+    '<p class="foot">Tube Times version '+VERSION+'</p>';
+}
+function widgetView(){
+  const w=S.widget||{};
+  let action;
+  if(w.err) action='<div class="err"><p>'+esc(w.err)+'</p><button class="btn" data-act="widget">Try again</button></div>';
+  else if(!w.ready) action='<p class="note">Getting your routes ready…</p>';
+  else action='<button class="btn primary" data-act="copywidget">Copy widget script</button>'+(w.copied?'<p class="okmsg">Copied. Now paste it into Scriptable.</p>':'')+
+    (w.show?'<div class="copybox"><p class="note">Copying didn’t work here. Tap in the box, Select All, then Copy.</p><textarea readonly id="widget-text">'+esc(w.text)+'</textarea></div>':'');
+  return '<div class="top"><h1 class="small">Widget</h1><button class="btn" data-act="settings">Back</button></div>'+
+    (store.routes.length?'':'<p class="note">Save a route first, then come back here.</p>')+
+    '<ol class="steps">'+
+    '<li>Install <b>Scriptable</b> (free) from the App Store.</li>'+
+    '<li>Tap <b>Copy widget script</b> below.</li>'+
+    '<li>Open Scriptable, tap <b>+</b>, paste, and name the script <b>Tube Times</b>.</li>'+
+    '<li>Add a Scriptable widget to your Home Screen or Lock Screen. Press and hold it, tap <b>Edit Widget</b>, and choose the <b>Tube Times</b> script.</li>'+
+    '<li>Optional: in <b>Parameter</b>, type a route name such as <b>To work</b> to always show that route. Leave it blank and it uses each route’s Open automatically setting.</li>'+
+    '</ol>'+action+
+    '<p class="note">The widget has your routes built in. If you add or change routes, copy the script again and replace the old one in Scriptable. iPhone decides how often widgets update, so the widget shows clock times, which stay correct between updates.</p>';
 }
 function statusLine(lines,status){
   const parts=lines.map(l=>{
@@ -668,6 +1009,26 @@ function bannerHtml(D,now){
   else if(D.cards&&D.cards.length) body+='<button class="btn" data-act="toalts">See other ways</button>';
   return '<div class="banner" role="alert"><strong>'+head+'</strong>'+body+'</div>';
 }
+function rowKey(r){return r.line+'|'+(r.vid||((r.destId||r.dest)+'@'+r.plat+'@'+Math.round(r.at/60000)));}
+function gapLine(D,first,now){
+  const g=D.gaps; if(!g||D.board.kind!=='direct') return '';
+  if(!g.ready) return '<div class="bnotes">Learning the usual gap between trains at this time ('+Math.min(g.days,3)+' of 3 days so far).</div>';
+  const lo=Math.max(1,Math.round(g.lo/60)), hi=Math.max(lo,Math.round(g.hi/60));
+  let s='Usually a train every <b>'+(lo===hi?'about '+lo:lo+'–'+hi)+' min</b> at this time';
+  if(first&&(first.at-now)>g.hi*1000+60000) s+='. Today’s wait is <b>longer than usual</b>';
+  return '<div class="bnotes">'+s+'.</div>';
+}
+function detailHtml(r){
+  const key=rowKey(r), d=S.trainDetail[key];
+  let h='<div class="tdetail">'+(r.loc?'<div>Now: '+esc(r.loc)+'</div>':'');
+  if(!d||d.loading) return h+'<div>Loading stops…</div></div>';
+  if(d.err) return h+'<div>'+esc(d.err)+'</div></div>';
+  h+='<ol class="stops">'+d.stops.map(s=>'<li class="'+(s.dest?'dest':'')+'"><span>'+esc(s.name)+'</span><span>'+(s.at?esc(clock(s.at)):'–')+'</span></li>').join('')+'</ol>';
+  if(d.more) h+='<div>…then '+d.more+' more stop'+(d.more>1?'s':'')+(r.dest?' to '+esc(r.dest):'')+'</div>';
+  else if(d.cont) h+='<div>Continues to '+esc(d.cont)+'</div>';
+  if(d.note) h+='<div>'+esc(d.note)+'</div>';
+  return h+'</div>';
+}
 function boardHtml(D,now){
   const b=D.board;
   if(!b){
@@ -677,85 +1038,96 @@ function boardHtml(D,now){
   }
   const rows=b.rows.filter(r=>r.at>=now-60000);
   const multi=b.lines.length>1;
+  const walkMs=D.walkTo!=null?D.walkTo*60000:null;
+  const notes=[];
+  if(D.walkTo!=null) notes.push('About <b>'+D.walkTo+' min</b> walk from '+placeWord(D.fp)+' to '+esc(b.depName));
+  if(D.busy!=null) notes.push(esc(b.depName)+' is <b>'+busyLabel(D.busy)+'</b> right now');
   const head='<div class="bhead">'+b.lines.map(l=>chip(l.line,l.lineName)).join('')+'<span>'+esc(b.depName)+'</span></div>'+
     '<div class="bsub">'+(b.kind==='direct'?'Trains that stop at '+esc(b.arrName):'No direct train. These trains stop at '+esc(b.arrName)+(b.next?', '+esc(b.next):'')+'.')+'</div>'+
-    statusLine(b.lines,D.status||{});
+    (notes.length?'<div class="bnotes">'+notes.join('<br>')+'</div>':'')+statusLine(b.lines,D.status||{});
   if(b.failed&&!rows.length) return '<div class="board">'+head+'<div class="msg">Couldn’t load live trains. '+esc(errText(D.boardErr))+' Tap Refresh to try again.</div></div>';
   const yes=rows.filter(r=>r.serves==='yes');
   const first=yes.find(r=>r.at>=now-30000);
+  const tooSoon=r=>walkMs!=null&&r.at<now+walkMs-30000;
   let hero;
   if(first){
     const s=(first.at-now)/1000;
     const thens=yes.filter(r=>r!==first&&r.at>first.at).slice(0,2).map(r=>Math.max(0,Math.floor((r.at-now)/60000)));
-    hero='<div class="hero"><span class="big">'+esc(minsLabel(s))+'</span>'+(thens.length?'<span class="then">then '+thens.join(', ')+' min</span>':'')+'</div>'+
-      (first.arrAt?'<div class="herosub">'+(first.arrExact?'Arrives ':'Arrives about ')+esc(b.arrName)+' '+esc(clock(first.arrAt))+'</div>':'');
+    hero='<div class="hero"><span class="big">'+esc(minsLabel(s))+'</span>'+(thens.length?'<span class="then">then '+thens.join(', ')+' min</span>':'')+'</div>';
+    if(first.arrAt) hero+='<div class="herosub">'+(first.arrExact?'Arrives ':'Arrives about ')+esc(b.arrName)+' '+esc(clock(first.arrAt))+
+      (D.walkFrom!=null?' · at '+placeWord(D.tp)+' about '+esc(clock(first.arrAt+D.walkFrom*60000)):'')+'</div>';
+    if(tooSoon(first)){
+      const make=yes.find(r=>!tooSoon(r));
+      hero+='<div class="herosub">Leaving '+placeWord(D.fp)+' now, the first train you’d make is '+(make?'in <b>'+esc(minsLabel((make.at-now)/1000))+'</b>':'not showing yet')+'.</div>';
+    }
     if(s>=600&&s<1200) hero+='<div class="warnline">The next train that stops at '+esc(b.arrName)+' is '+Math.floor(s/60)+' min away.</div>';
   }else hero='<div class="warnline" style="margin-top:14px">No train that stops at '+esc(b.arrName)+' is showing right now.</div>';
+  hero+=gapLine(D,first,now);
   const rowHtml=(r,dim)=>{
-    const s=(r.at-now)/1000;
+    const s=(r.at-now)/1000, key=rowKey(r), open=S.trainOpen===key;
     const sub1=[r.via?'via '+r.via:'',r.plat].filter(Boolean).join(' · ');
     const arrTxt=!dim&&r.serves==='yes'&&r.arrAt?'<small class="arr">'+(r.arrExact?'Arrives ':'Arrives about ')+esc(clock(r.arrAt))+'</small>':'';
-    const tag=r.serves==='maybe'?'<span class="tag">Not confirmed</span>':'';
-    return '<div class="trow'+(dim?' dim':'')+(!dim&&r===first?' first':'')+'"><div class="dest">'+(multi?chip(r.line,r.lineName)+' ':'')+esc(r.dest||'Check front of train')+
-      (sub1?'<small>'+esc(sub1)+'</small>':'')+(r.loc?'<small>'+esc(r.loc)+'</small>':'')+arrTxt+'</div>'+
-      '<div class="right">'+tag+'<span class="mins">'+esc(minsLabel(s))+'</span><span class="clk">'+esc(clock(r.at))+'</span></div></div>';
+    const tag=r.serves==='maybe'?'<span class="tag">Not confirmed</span>':(!dim&&tooSoon(r)?'<span class="tag soon">Too soon from '+placeWord(D.fp)+'</span>':'');
+    return '<button class="trow'+(dim?' dim':'')+(!dim&&r===first?' first':'')+'" data-act="train" data-key="'+esc(key)+'" aria-expanded="'+open+'"><div class="dest">'+(multi?chip(r.line,r.lineName)+' ':'')+esc(r.dest||'Check front of train')+
+      (sub1?'<small>'+esc(sub1)+'</small>':'')+(r.loc&&!open?'<small>'+esc(r.loc)+'</small>':'')+arrTxt+'</div>'+
+      '<div class="right">'+tag+'<span class="mins">'+esc(minsLabel(s))+'</span><span class="clk">'+esc(clock(r.at))+'</span></div></button>'+(open?detailHtml(r):'');
   };
   const main=rows.filter(r=>r.serves!=='no').slice(0,8);
-  const hidden=rows.filter(r=>r.serves==='no');
+  const hidden=rows.filter(r=>r.serves==='no'&&r.dir!=='opposite'&&r.dir!=='terminates');
   const anyMaybe=main.some(r=>r.serves==='maybe');
   return '<div class="board">'+head+hero+main.map(r=>rowHtml(r,false)).join('')+
     (anyMaybe?'<div class="small-note">Not confirmed: TfL hasn’t said yet whether this train stops at '+esc(b.arrName)+'. Check the front of the train.</div>':'')+
-    (hidden.length?'<button class="linkbtn" data-act="hidden">'+(S.showHidden?'Hide':'Show')+' '+hidden.length+(hidden.length>1?' trains that don’t':' train that doesn’t')+' stop at '+esc(b.arrName)+'</button>'+
+    (hidden.length?'<button class="linkbtn" data-act="hidden">'+(S.showHidden?'Hide':'Show')+' '+hidden.length+(hidden.length>1?' trains going your way that don’t':' train going your way that doesn’t')+' stop at '+esc(b.arrName)+'</button>'+
       (S.showHidden?hidden.slice(0,10).map(r=>rowHtml(r,true)).join(''):''):'')+
-    '</div>';
+    '<div class="small-note">Tap a train to see its stops.</div></div>';
 }
 function describeCard(c){
-  if(c.synthetic) return lineLabel(c.lineName);
-  const names=[...new Set(c.legs.filter(l=>!isWalk(l)).map(l=>lineLabel(legLineName(l))))];
+  if(c.synthetic) return nameOf(c.mode,c.lineName);
+  const names=[...new Set(c.legs.filter(l=>!isWalk(l)).map(legName))];
   const last=c.legs[c.legs.length-1];
   let s=names.join(' + ')||'Walk';
   if(names.length&&last&&isWalk(last)&&last.duration>=3) s+=', then walk '+last.duration+' min';
   return s;
 }
 function cardHtml(c,best,now){
-  const key=c.sig;
-  const open=!!S.open[key];
+  const key=c.sig, open=!!S.open[key], D=S.data;
   let cmp;
-  if(c.est==null) cmp='<span class="cmp none">No train showing</span>';
+  if(c.est==null) cmp='<span class="cmp none">No '+(c.mode==='bus'?'bus':'train')+' showing</span>';
   else if(best==null||c.est-best<30000) cmp='<span class="cmp best">Fastest</span>';
   else cmp='<span class="cmp">+'+Math.round((c.est-best)/60000)+' min</span>';
-  const arrive=c.est!=null?'Arrives '+esc(clock(c.est))+' <span>· '+minsFromNow(c.est,now)+' min</span>':'Arrival unknown';
-  const chips=c.synthetic?chip(c.line,c.lineName):c.legs.map(l=>isWalk(l)?(l.duration>=1?'<span class="walk">Walk '+l.duration+' min</span>':''):chip(legLine(l)||(l.mode&&l.mode.id),legLineName(l))).join('');
+  const where=D.tp?' at '+placeWord(D.tp):'';
+  const arrive=c.est!=null?'Arrives'+where+' '+esc(clock(c.est))+' <span>· '+minsFromNow(c.est,now)+' min</span>':'Arrival unknown';
+  const chips=c.synthetic?chip(c.line,c.lineName):c.legs.map(l=>isWalk(l)?(l.duration>=1?'<span class="walk">Walk '+l.duration+' min</span>':''):legChip(l)).join('');
+  const what=c.mode==='bus'?'bus':'train', nm=nameOf(c.mode,c.lineName);
   let first='';
-  if(c.kind==='live'){
-    first=c.train?'Next train <b>'+esc(minsLabel((c.train.at-now)/1000))+'</b> from '+esc(c.depName)+' · '+esc(lineLabel(c.lineName)):
-      '<span class="none">No train showing</span> on the '+esc(lineLabel(c.lineName))+' from '+esc(c.depName);
-  }else if(c.kind==='estimate') first='Live times don’t reach that far ahead yet, so this uses the timetable.';
+  if(c.kind==='live') first=c.train?'Next '+what+' <b>'+esc(minsLabel((c.train.at-now)/1000))+'</b> from '+esc(c.depName)+' · '+esc(nm):'<span class="none">No '+what+' showing</span> on the '+esc(nm)+' from '+esc(c.depName);
+  else if(c.kind==='estimate') first='Live times from '+esc(c.depName)+' don’t reach that far ahead yet, so this uses the timetable.';
   else if(c.kind==='timetable') first='Timetable only'+(c.firstAt?': leaves '+esc(c.depName)+' at <b>'+esc(clock(c.firstAt))+'</b>':'');
   else first='Walk all the way';
-  const pills=(c.lineIds||[]).map(id=>{const s=S.data.status[id];if(!s||s.level==='ok')return '';return '<span class="pill '+s.level+'">'+esc(lineLabel(s.name||lineNameOf(id)))+': '+esc(s.desc)+'</span>';}).filter(Boolean).join(' ');
+  const stOf=id=>D.status[id];
+  const pills=(c.lineIds||[]).map(id=>{const s=stOf(id);if(!s||s.level==='ok')return '';return '<span class="pill '+s.level+'">'+esc(nameOf(s.mode,s.name||lineNameOf(id)))+': '+esc(s.desc)+'</span>';}).filter(Boolean).join(' ');
   let body='';
   if(open){
     let list;
-    if(c.synthetic) list='<li><span>'+esc(lineLabel(c.lineName))+' to '+esc(c.arrName)+'<small>'+esc(c.depName)+' → '+esc(c.arrName)+'</small></span>'+(c.train&&c.train.arrAt?'<span class="dur">'+Math.round((c.train.arrAt-c.train.at)/60000)+' min</span>':'')+'</li>';
+    if(c.synthetic) list='<li><span>'+esc(nm)+' to '+esc(c.arrName)+'<small>'+esc(c.depName)+' → '+esc(c.arrName)+'</small></span>'+(c.train&&c.train.arrAt?'<span class="dur">'+Math.round((c.train.arrAt-c.train.at)/60000)+' min</span>':'')+'</li>';
     else list=c.legs.map(l=>{
-      const w=isWalk(l);
-      const stops=l.path&&l.path.stopPoints?Math.max(0,l.path.stopPoints.length-1):0;
+      const w=isWalk(l), stops=l.path&&l.path.stopPoints?Math.max(0,l.path.stopPoints.length-1):0;
       return '<li><span>'+esc((l.instruction&&l.instruction.summary)||'')+(w?'':'<small>'+esc(cleanName(l.departurePoint&&l.departurePoint.commonName))+' → '+esc(cleanName(l.arrivalPoint&&l.arrivalPoint.commonName))+(stops?' · '+stops+' stop'+(stops>1?'s':''):'')+'</small>')+'</span><span class="dur">'+(l.duration||0)+' min</span></li>';
     }).join('');
-    const reasons=(c.lineIds||[]).map(id=>{const s=S.data.status[id];return s&&s.level!=='ok'?s.reasons.map(x=>'<p class="note">'+esc(x)+'</p>').join(''):'';}).join('');
+    const reasons=(c.lineIds||[]).map(id=>{const s=stOf(id);return s&&s.level!=='ok'?s.reasons.map(x=>'<p class="note">'+esc(x)+'</p>').join(''):'';}).join('');
     body='<div class="jbody"><ul class="legs">'+list+'</ul>'+reasons+'</div>';
   }
   return '<div class="card'+(c.direct?' direct':'')+'"><button class="jhead" data-act="toggle" data-key="'+esc(key)+'" aria-expanded="'+open+'">'+
     (c.direct?'<span class="kicker">Direct</span>':'')+
     '<div class="cardtop"><div class="arrive">'+arrive+'</div>'+cmp+'</div>'+
-    '<div class="chips">'+chips+'</div>'+
-    '<div class="firsttrain">'+first+'</div>'+
+    '<div class="chips">'+chips+'</div><div class="firsttrain">'+first+'</div>'+
     (pills?'<div class="chips">'+pills+'</div>':'')+'</button>'+body+'</div>';
 }
 function cardsHtml(D,now){
   const cards=D.cards||[];
-  let h='<h2 class="section-title" id="alts">Ways to get there</h2><p class="section-sub">Ranked by arrival time. Times use the live first train; changes and walks after that are timetable estimates.</p>';
+  const door=D.doorToDoor&&(D.fp||D.tp);
+  let h='<h2 class="section-title" id="alts">Ways to get there</h2><p class="section-sub">'+(door?'Door to door, ranked':'Ranked')+' by arrival time. Times use the live first '+(store.settings.buses?'train or bus':'train')+'; changes and walks after that are timetable estimates.</p>';
+  if(D.placeErr) h+='<p class="note">TfL couldn’t plan from your postcode ('+esc(D.placeErr)+'), so these are station-to-station times. Check the postcode in Settings.</p>';
   if(!cards.length){
     h+=D.planErr?'<div class="err"><p>Couldn’t load other ways. '+esc(errText(D.planErr))+'</p></div>':'<p class="note">No journeys found.</p>';
     return h;
@@ -764,25 +1136,37 @@ function cardsHtml(D,now){
   const best=ests.length?Math.min(...ests):null;
   return h+'<div class="stack">'+cards.map(c=>cardHtml(c,best,now)).join('')+'</div>';
 }
+function worksHtml(D){
+  if(!D.works||!D.works.length) return '';
+  return '<h2 class="section-title">Planned works</h2><p class="section-sub">Starting in the next 7 days on '+(D.works.length>1?'lines':'the line')+' this route uses. Tap for details.</p><div class="stack">'+
+    D.works.map((w,i)=>{const k='works'+i,open=!!S.open[k];
+      return '<div class="card works"><button class="jhead" data-act="toggle" data-key="'+k+'" aria-expanded="'+open+'"><div class="cardtop"><div class="arrive">'+esc(dayRange(w.from,w.to))+'</div><span class="pill warn">'+esc(w.desc)+'</span></div>'+
+        '<div class="chips">'+chip(w.line,w.name)+'</div>'+(open&&w.reason?'<p class="note">'+esc(w.reason)+'</p>':'')+'</button></div>';}).join('')+'</div>';
+}
 function routeView(){
   const r=S.route, now=Date.now();
   const from=S.reversed?r.to:r.from, to=S.reversed?r.from:r.to;
   const upd=S.loading?'Updating…':(S.updated?'<b>Live</b> · updated '+esc(S.updated.toLocaleTimeString('en-GB',{timeZone:'Europe/London'})):'');
   const D=S.data;
-  return '<div class="top"><button class="btn" data-act="back">‹ Routes</button><button class="btn ghost" data-act="edit">Edit</button></div>'+
-    '<p class="eyebrow">'+esc(S.reversed?'Reversed':r.name)+'</p>'+
+  const copy=S.copied==='debug'?'<p class="okmsg">Copied. Paste it into your chat with Claude and say what looked wrong.</p>':'';
+  const copyBox=S.copyText?'<div class="copybox"><p class="note">Copying didn’t work here. Tap in the box, Select All, then Copy.</p><textarea readonly>'+esc(S.copyText)+'</textarea></div>':'';
+  return '<div class="top"><button class="btn" data-act="back">‹ Routes</button>'+(r.temp?'<button class="btn primary" data-act="savetemp">Save route</button>':'<button class="btn ghost" data-act="edit">Edit</button>')+'</div>'+
+    '<p class="eyebrow">'+esc(r.temp?'Quick check · not saved':S.reversed?'Reversed':r.name)+'</p>'+
     '<h1 class="small">'+esc(cleanName(from.name))+' → '+esc(cleanName(to.name))+'</h1>'+
     '<div class="row-actions"><button class="btn" data-act="reverse">Reverse</button><button class="btn" data-act="refresh">Refresh</button></div>'+
     '<div class="meta" aria-live="polite" style="margin-bottom:12px">'+upd+'</div>'+
     (S.err?'<div class="err" role="alert"><p>'+esc(S.err)+'</p><button class="btn" data-act="refresh">Try again</button></div>':'')+
-    (D?bannerHtml(D,now)+boardHtml(D,now)+cardsHtml(D,now):(S.loading?'<div class="board"><div class="msg">Loading live trains…</div></div>':''))+
-    (S.confirmDel?'<div class="confirm"><span>Remove this route?</span><button class="btn danger" data-act="delyes">Remove</button><button class="btn" data-act="delno">Keep</button></div>':
-      '<div class="confirm"><button class="btn ghost" data-act="del">Remove this route</button></div>')+
-    '<p class="foot">Live times from Transport for London. The board updates every 30 seconds.</p>';
+    (D?bannerHtml(D,now)+boardHtml(D,now)+cardsHtml(D,now)+worksHtml(D):(S.loading?'<div class="board"><div class="msg">Loading live trains…</div></div>':''))+
+    '<div class="bottom-actions">'+(D||S.err?'<button class="btn ghost" data-act="debug">Something’s wrong? Copy details for Claude</button>':'')+copy+copyBox+
+    (r.temp?'':S.confirmDel?'<div class="confirm"><span>Delete this route?</span><button class="btn danger" data-act="delyes">Delete</button><button class="btn" data-act="delno">Keep</button></div>':
+      '<button class="btn ghost" data-act="del">Delete this route</button>')+'</div>'+
+    '<p class="foot">Live times from Transport for London. The board updates every 30 seconds.'+(D&&D.busy!=null?' Busyness compares the station with its usual busiest time.':'')+'</p>';
 }
 function render(){
   if(S.view==='home') $app.innerHTML=homeView();
   else if(S.view==='form') $app.innerHTML=formView();
+  else if(S.view==='settings') $app.innerHTML=settingsView();
+  else if(S.view==='widget') $app.innerHTML=widgetView();
   else $app.innerHTML=routeView();
 }
 
@@ -809,12 +1193,56 @@ async function refreshGlances(){
       try{
         const res=await computeRoute(r,false,{cards:false});
         const t=res.board?firstYes(res.board.rows,Date.now()):null;
-        S.glance[r.id]={none:!res.board||(res.board.failed&&!res.board.rows.length),at:t?t.at:null,change:res.board&&res.board.kind==='firstleg'?res.board.arrName:null};
+        S.glance[r.id]={none:!res.board||(res.board.failed&&!res.board.rows.length),at:t?t.at:null,
+          change:res.board&&res.board.kind==='firstleg'?res.board.arrName:null,works:res.works.length?res.works[0].from:null};
       }catch(e){S.glance[r.id]={err:true};}
     }));
   }finally{glanceBusy=false;}
   if(S.view==='home') render();
 }
+async function loadTrainDetail(key){
+  const D=S.data, b=D&&D.board; if(!b) return;
+  const r=b.rows.find(x=>rowKey(x)===key); if(!r) return;
+  S.trainDetail[key]={loading:true}; render();
+  try{
+    const L=b.lines.find(l=>l.line===r.line)||b.lines[0];
+    const seq=await getSeqs(r.line);
+    const path=trainPath(seq.routes,L.dep,L.arr,r.destId,r.viaId,r.serves);
+    if(!path||!path.length){S.trainDetail[key]={err:'TfL’s route data doesn’t show where this train goes next.'};render();return;}
+    const stopAt=r.serves==='yes'?path.indexOf(L.arr):-1;
+    const shown=stopAt>=0?path.slice(0,stopAt+1):path.slice(0,12);
+    const vidOk=!!r.vid;
+    let times=shown.map(()=>null);
+    if(vidOk){
+      const base='/Line/'+encodeURIComponent(r.line)+'/Arrivals/';
+      const lists=await Promise.all(shown.map(id=>tflMemo(base+encodeURIComponent(id)).catch(()=>[])));
+      times=lists.map(list=>{const m=(list||[]).filter(p=>String(p.vehicleId||'').trim()===r.vid).map(p=>predAt(p,Date.now())).filter(t=>t>r.at-60000&&t<r.at+7200000).sort((a,b)=>a-b);return m.length?m[0]:null;});
+    }
+    const rest=path.length-shown.length;
+    S.trainDetail[key]={stops:shown.map((id,i)=>({name:cleanName(seq.names[id]||id),at:times[i],dest:i===stopAt})),
+      more:stopAt<0&&rest>0?rest:0,cont:stopAt>=0&&rest>0?cleanName(seq.names[path[path.length-1]]||r.dest):'',
+      note:vidOk?(times.some(Boolean)?'Times are TfL predictions; stops further away may not have one yet.':'TfL hasn’t predicted this train at the next stops yet.'):'TfL doesn’t identify this train, so times at each stop aren’t available.'};
+  }catch(e){S.trainDetail[key]={err:'Couldn’t load the stops. '+errText(e)};}
+  if(S.view==='route') render();
+}
+function debugText(){
+  const D=S.data||{}, r=S.route;
+  const st=x=>x&&{id:x.id,name:x.name,ics:x.ics,ids:x.ids,lines:x.lines};
+  const obj={app:'Tube Times '+VERSION,at:new Date().toISOString(),view:{reversed:S.reversed,error:S.err},
+    route:{name:r.name,temp:!!r.temp,from:st(D.o||r.from),to:st(D.d||r.to),fromPlace:D.fp||'',toPlace:D.tp||''},
+    board:D.board&&{kind:D.board.kind,lines:D.board.lines,rows:D.board.rows.map(x=>({line:x.line,vid:x.vid,dest:x.dest,destId:x.destId,via:x.via,plat:x.plat,at:new Date(x.at).toISOString(),serves:x.serves,why:x.why,dir:x.dir,arrAt:x.arrAt?new Date(x.arrAt).toISOString():null,exact:x.arrExact}))},
+    raw:D.raw,journeys:D.journeys,cards:(D.cards||[]).map(c=>({sig:c.sig,direct:c.direct,kind:c.kind,est:c.est?new Date(c.est).toISOString():null,first:c.train?new Date(c.train.at).toISOString():null})),
+    status:D.status,works:D.works,busy:D.busy,walkTo:D.walkTo,walkFrom:D.walkFrom,doorToDoor:D.doorToDoor,
+    errors:{board:D.boardErr?errText(D.boardErr):null,plan:D.planErr?errText(D.planErr):null,place:D.placeErr}};
+  return 'Tube Times details for Claude\n'+JSON.stringify(obj);
+}
+function copyText(text,ok,fail){
+  try{
+    if(!navigator.clipboard||!navigator.clipboard.writeText) throw new Error('no clipboard');
+    navigator.clipboard.writeText(text).then(ok,fail);
+  }catch(e){fail();}
+}
+let hiddenAt=0;
 setInterval(()=>{
   if(document.hidden) return;
   if(S.view==='route'&&!S.loading) refreshRoute(false);
@@ -822,21 +1250,44 @@ setInterval(()=>{
 },30000);
 setInterval(()=>{if(!document.hidden&&(S.view==='route'||S.view==='home'))render();},10000);
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden) return;
+  if(document.hidden){hiddenAt=Date.now();return;}
+  const away=hiddenAt?Date.now()-hiddenAt:0;
+  if(away>30*60000&&(S.view==='home'||S.view==='route')&&autoOpen()) return;
   if(S.view==='route'&&!S.loading) refreshRoute(false);
   else if(S.view==='home') refreshGlances();
 });
-function openRoute(id){
-  const r=store.routes.find(x=>x.id===id); if(!r) return;
-  Object.assign(S,{view:'route',route:r,reversed:false,data:null,updated:null,err:null,open:{},showHidden:false,confirmDel:false});
+function openRoute(id){const r=store.routes.find(x=>x.id===id);if(r)openTemp(r);}
+function openTemp(r){
+  Object.assign(S,{view:'route',route:r,reversed:false,data:null,updated:null,err:null,open:{},showHidden:false,confirmDel:false,trainOpen:null,trainDetail:{},copied:null,copyText:null});
   window.scrollTo(0,0); refreshRoute(false);
 }
-function goHome(){S.view='home';S.token++;S.loading=false;render();refreshGlances();}
-function newForm(mode,r){
-  if(mode==='edit') return {mode,id:r.id,from:r.from,to:r.to,name1:r.name,name2:'',both:false,res:{from:[],to:[]}};
-  return {mode:'add',from:null,to:null,name1:'',name2:'',both:true,res:{from:[],to:[]}};
+function autoOpen(){
+  const slot=autoSlot(Date.now());
+  const r=store.routes.find(x=>x.auto===slot);
+  if(!r) return false;
+  if(S.view==='route'&&S.route&&S.route.id===r.id&&!S.reversed) return false;
+  openRoute(r.id); return true;
 }
-function keepNames(){const a=document.getElementById('name1'),b=document.getElementById('name2');if(a)S.form.name1=a.value;if(b)S.form.name2=b.value;}
+function openFromUrl(){
+  const q=new URLSearchParams(location.search), f=q.get('from'), t=q.get('to');
+  if(!f||!t) return false;
+  try{history.replaceState(null,'',location.pathname);}catch(e){}
+  const r=store.routes.find(x=>x.from.id===f&&x.to.id===t);
+  if(r){openRoute(r.id);return true;}
+  openTemp({id:'quick',name:'Quick check',temp:true,from:{id:f,name:q.get('fn')||f},to:{id:t,name:q.get('tn')||t}});
+  return true;
+}
+function goHome(){S.homeEdit=false;S.confirmId=null;S.view='home';S.token++;S.loading=false;render();refreshGlances();}
+function newForm(mode,r){
+  const base={mode,from:null,to:null,name1:'',name2:'',both:mode==='add',fromPlace:'',toPlace:'',auto:'',res:{from:[],to:[]}};
+  if(mode==='edit') return Object.assign(base,{id:r.id,from:r.from,to:r.to,name1:r.name,fromPlace:r.fromPlace||'',toPlace:r.toPlace||'',auto:r.auto||''});
+  return base;
+}
+function keepFields(){
+  const v=id=>{const el=document.getElementById(id);return el?el.value:null;};
+  const f=S.form;
+  [['name1','name1'],['name2','name2'],['fromPlace','fromPlace'],['toPlace','toPlace'],['auto','auto']].forEach(([id,k])=>{const x=v(id);if(x!=null)f[k]=x;});
+}
 let searchTimer=null;
 function onSearch(which,q){
   clearTimeout(searchTimer);
@@ -850,50 +1301,94 @@ function onSearch(which,q){
       const inp=document.getElementById('q-'+which); if(!inp||inp.value.trim()!==q) return;
       const seen=new Set(); const m=(r.matches||[]).filter(x=>x.id&&!seen.has(x.id)&&seen.add(x.id)).slice(0,8);
       S.form.res[which]=m;
-      box.innerHTML=m.length?m.map((x,i)=>'<button class="res" data-act="pick" data-which="'+which+'" data-i="'+i+'"><span>'+esc(cleanName(x.name))+'</span><span class="modes">'+esc((x.modes||[]).map(s=>s==='national-rail'?'rail':s==='elizabeth-line'?'Elizabeth line':s).join(', '))+'</span></button>').join(''):'<div class="hint">No stations found.</div>';
+      box.innerHTML=m.length?m.map((x,i)=>'<button class="res" data-act="pick" data-which="'+which+'" data-i="'+i+'"><span>'+esc(cleanName(x.name))+'</span><span class="modes">'+esc((x.modes||[]).filter(s=>s!=='bus').map(s=>s==='national-rail'?'rail':s==='elizabeth-line'?'Elizabeth line':s).join(', '))+'</span></button>').join(''):'<div class="hint">No stations found.</div>';
     }catch(e){box.innerHTML='<div class="hint">'+esc(errText(e))+'</div>';}
   },250);
 }
 function newId(){return 'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
 function saveForm(){
-  keepNames();
+  keepFields();
   const f=S.form, err=document.getElementById('form-err');
   if(!f.from||!f.to){err.textContent='Pick both stations from the lists.';return;}
   if(f.from.id===f.to.id){err.textContent='Choose two different stations.';return;}
   const fr=f.from,to=f.to;
+  if(f.mode==='quick'){S.form=null;openTemp({id:'quick',name:'Quick check',temp:true,from:fr,to:to,fromPlace:f.fromPlace,toPlace:f.toPlace});return;}
   const n1=(f.name1||'').trim()||cleanName(fr.name)+' → '+cleanName(to.name);
   if(f.mode==='edit'){
     const r=store.routes.find(x=>x.id===f.id);
-    if(r){r.name=n1;r.from=fr;r.to=to;}
+    if(r) Object.assign(r,{name:n1,from:fr,to:to,fromPlace:f.fromPlace,toPlace:f.toPlace,auto:f.auto});
     saveStore(); S.form=null;
     if(r){openRoute(r.id);return;}
     goHome(); return;
   }
-  store.routes.push({id:newId(),name:n1,from:fr,to:to});
+  const flip={am:'pm',pm:'am'};
+  store.routes.push({id:newId(),name:n1,from:fr,to:to,fromPlace:f.fromPlace,toPlace:f.toPlace,auto:f.auto});
   if(f.both){
     const n2=(f.name2||'').trim()||cleanName(to.name)+' → '+cleanName(fr.name);
-    store.routes.push({id:newId(),name:n2,from:JSON.parse(JSON.stringify(to)),to:JSON.parse(JSON.stringify(fr))});
+    store.routes.push({id:newId(),name:n2,from:JSON.parse(JSON.stringify(to)),to:JSON.parse(JSON.stringify(fr)),fromPlace:f.toPlace,toPlace:f.fromPlace,auto:flip[f.auto]||''});
   }
   saveStore(); S.form=null; goHome();
+}
+function saveSettings(){
+  const h=document.getElementById('pc-home').value.trim(), w=document.getElementById('pc-work').value.trim();
+  if(h&&!validPostcode(h)){S.settingsMsg='That home postcode doesn’t look right. Check it and try again.';render();return;}
+  if(w&&!validPostcode(w)){S.settingsMsg='That work postcode doesn’t look right. Check it and try again.';render();return;}
+  store.settings.home=h?normPostcode(h):''; store.settings.work=w?normPostcode(w):'';
+  store.settings.buses=document.getElementById('buses').checked;
+  store.routes.forEach(r=>{if(r.fromPlace&&!store.settings[r.fromPlace])r.fromPlace='';if(r.toPlace&&!store.settings[r.toPlace])r.toPlace='';});
+  saveStore(); planMem.clear(); S.settingsMsg='Saved.'; render();
+}
+function buildWidgetScript(){
+  const src=document.getElementById('appscript').textContent;
+  const logic=src.split('// <'+'logic>')[1].split('// </'+'logic>')[0];
+  const runtime=document.getElementById('widget-runtime').textContent;
+  const routes=store.routes.map(r=>({name:r.name,auto:r.auto||'',
+    from:{id:r.from.id,name:cleanName(r.from.name),ids:r.from.ids||[],lines:r.from.lines||[]},
+    to:{id:r.to.id,name:cleanName(r.to.name),ids:r.to.ids||[],lines:r.to.lines||[]}}));
+  return '// Tube Times widget for Scriptable, made '+new Date().toISOString().slice(0,10)+' (app version '+VERSION+').\n'+
+    '// Copy it again from the app after changing your routes.\n'+
+    'const ROUTES='+JSON.stringify(routes)+';\nconst APP_URL='+JSON.stringify(location.origin+location.pathname)+';\n'+logic+'\n'+runtime;
+}
+async function prepareWidget(){
+  S.widget={ready:false}; render();
+  try{
+    await Promise.all(store.routes.flatMap(r=>[resolveStation(r.from),resolveStation(r.to)]));
+    saveStore();
+    S.widget={ready:true,text:buildWidgetScript()};
+  }catch(e){S.widget={err:'Couldn’t get your routes ready. '+errText(e)};}
+  if(S.view==='widget') render();
 }
 $app.addEventListener('click',e=>{
   const el=e.target.closest('[data-act]'); if(!el) return;
   const act=el.dataset.act;
   if(act==='open') openRoute(el.dataset.id);
-  else if(act==='add'){S.form=newForm('add');S.view='form';render();const q=document.getElementById('q-from');if(q)q.focus();}
+  else if(act==='add'||act==='quick'){S.form=newForm(act);S.view='form';render();const q=document.getElementById('q-from');if(q)q.focus();}
   else if(act==='edit'){S.token++;S.loading=false;S.form=newForm('edit',S.route);S.view='form';render();}
   else if(act==='cancel'){const f=S.form;S.form=null;if(f&&f.mode==='edit')openRoute(f.id);else goHome();}
   else if(act==='back') goHome();
-  else if(act==='pick'){keepNames();const w=el.dataset.which;const x=S.form.res[w][+el.dataset.i];
+  else if(act==='settings'){S.token++;S.loading=false;S.settingsMsg='';S.view='settings';render();}
+  else if(act==='savesettings') saveSettings();
+  else if(act==='widget'){S.view='widget';prepareWidget();}
+  else if(act==='copywidget'){const w=S.widget;copyText(w.text,()=>{w.copied=true;w.show=false;render();},()=>{w.show=true;render();});}
+  else if(act==='homeedit'){S.homeEdit=!S.homeEdit;S.confirmId=null;render();}
+  else if(act==='askdel'){S.confirmId=el.dataset.id;render();}
+  else if(act==='delhomeno'){S.confirmId=null;render();}
+  else if(act==='delhome'){store.routes=store.routes.filter(r=>r.id!==el.dataset.id);delete S.glance[el.dataset.id];saveStore();S.confirmId=null;if(!store.routes.length)S.homeEdit=false;render();}
+  else if(act==='savetemp'){const r=S.route,clone=x=>JSON.parse(JSON.stringify(x));S.token++;S.loading=false;
+    S.form=Object.assign(newForm('add'),{from:clone(S.reversed?r.to:r.from),to:clone(S.reversed?r.from:r.to),
+      fromPlace:(S.reversed?r.toPlace:r.fromPlace)||'',toPlace:(S.reversed?r.fromPlace:r.toPlace)||''});S.view='form';render();}
+  else if(act==='pick'){keepFields();const w=el.dataset.which;const x=S.form.res[w][+el.dataset.i];
     S.form[w]={id:x.id,name:x.name,ics:x.icsId||'',lat:x.lat,lon:x.lon};render();
     const nq=document.getElementById('q-to');if(w==='from'&&nq)nq.focus();}
-  else if(act==='unpick'){keepNames();const w=el.dataset.which;S.form[w]=null;render();const q=document.getElementById('q-'+w);if(q)q.focus();}
+  else if(act==='unpick'){keepFields();const w=el.dataset.which;S.form[w]=null;render();const q=document.getElementById('q-'+w);if(q)q.focus();}
   else if(act==='save') saveForm();
-  else if(act==='reverse'){S.reversed=!S.reversed;S.data=null;S.open={};S.showHidden=false;refreshRoute(false);}
+  else if(act==='reverse'){S.reversed=!S.reversed;S.data=null;S.open={};S.showHidden=false;S.trainOpen=null;refreshRoute(false);}
   else if(act==='refresh') refreshRoute(true);
   else if(act==='toggle'){const k=el.dataset.key;S.open[k]=!S.open[k];render();}
   else if(act==='hidden'){S.showHidden=!S.showHidden;render();}
+  else if(act==='train'){const k=el.dataset.key;if(S.trainOpen===k){S.trainOpen=null;render();}else{S.trainOpen=k;loadTrainDetail(k);}}
   else if(act==='toalts'){const a=document.getElementById('alts');if(a)a.scrollIntoView({behavior:'smooth',block:'start'});}
+  else if(act==='debug'){const t=debugText();copyText(t,()=>{S.copied='debug';S.copyText=null;render();},()=>{S.copyText=t;S.copied=null;render();});}
   else if(act==='del'){S.confirmDel=true;render();}
   else if(act==='delno'){S.confirmDel=false;render();}
   else if(act==='delyes'){store.routes=store.routes.filter(r=>r.id!==S.route.id);saveStore();goHome();}
@@ -905,10 +1400,17 @@ $app.addEventListener('input',e=>{
   else if(t.id==='name2') S.form.name2=t.value;
 });
 $app.addEventListener('change',e=>{
-  if(e.target.id==='both'){keepNames();S.form.both=e.target.checked;render();}
+  const t=e.target;
+  if(t.id==='both'){keepFields();S.form.both=t.checked;render();}
+  else if(t.id==='fromPlace'||t.id==='toPlace'){
+    keepFields();
+    const a=document.getElementById('auto');
+    if(t.id==='fromPlace'&&a&&!a.value&&t.value){a.value=t.value==='home'?'am':'pm';S.form.auto=a.value;}
+  }
+  else if(t.id==='auto') S.form.auto=t.value;
 });
 render();
-refreshGlances();
+if(!openFromUrl()&&!autoOpen()) refreshGlances();
 </script>
 </body>
 </html>
